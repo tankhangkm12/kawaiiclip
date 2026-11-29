@@ -430,17 +430,20 @@ impl OverlayState {
         // Header
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         header.add_css_class("kawaii-header");
+        header.set_valign(gtk4::Align::Start);
 
-        let avatar = gtk4::Picture::new();
+        let avatar = gtk4::Image::new();
         avatar.add_css_class("kawaii-avatar");
-        avatar.set_size_request(34, 34);
-        avatar.set_can_shrink(true);
+        avatar.set_pixel_size(38);
+        avatar.set_valign(gtk4::Align::Center);
+        avatar.set_halign(gtk4::Align::Center);
         if let Some(tex) = texture_from_bytes(ICON_PNG) {
             avatar.set_paintable(Some(&tex));
         }
 
         let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         title_col.set_hexpand(true);
+        title_col.set_valign(gtk4::Align::Center);
         let title_lbl = gtk4::Label::new(Some("KawaiiClip ✿"));
         title_lbl.add_css_class("kawaii-title");
         title_lbl.set_halign(gtk4::Align::Start);
@@ -453,16 +456,19 @@ impl OverlayState {
 
         let term_btn = gtk4::Button::with_label("Ctrl+V");
         term_btn.add_css_class("kawaii-pill-btn");
+        term_btn.set_valign(gtk4::Align::Center);
         term_btn.set_tooltip_text(Some(
             "Chuyển chế độ Auto-Paste: Ctrl+V (App thường) / Ctrl+Shift+V (Terminal)",
         ));
 
         let clear_btn = gtk4::Button::with_label("Clear all");
         clear_btn.add_css_class("kawaii-pill-btn");
+        clear_btn.set_valign(gtk4::Align::Center);
         clear_btn.set_tooltip_text(Some("Xóa hết lịch sử (giữ lại các mục đã ghim 📌)"));
 
         let close_btn = gtk4::Button::with_label("✕");
         close_btn.add_css_class("kawaii-icon-btn");
+        close_btn.set_valign(gtk4::Align::Center);
         close_btn.set_tooltip_text(Some("Đóng (Esc)"));
 
         header.append(&avatar);
@@ -491,7 +497,9 @@ impl OverlayState {
         // Search box
         let search_entry = gtk4::SearchEntry::new();
         search_entry.add_css_class("kawaii-search");
-        search_entry.set_placeholder_text(Some("Tìm nhanh trong clipboard, emoji, kaomoji..."));
+        search_entry.set_placeholder_text(Some(
+            "Tìm nhanh (Ctrl+F hoặc /)... clipboard, emoji, kaomoji",
+        ));
         root.append(&search_entry);
 
         // Content Stack
@@ -514,9 +522,10 @@ impl OverlayState {
         empty_box.set_halign(gtk4::Align::Center);
         empty_box.set_vexpand(true);
 
-        let mascot = gtk4::Picture::new();
-        mascot.set_size_request(160, 160);
-        mascot.set_can_shrink(true);
+        let mascot = gtk4::Image::new();
+        mascot.set_pixel_size(150);
+        mascot.set_halign(gtk4::Align::Center);
+        mascot.set_valign(gtk4::Align::Center);
         if let Some(tex) = texture_from_bytes(MASCOT_PNG) {
             mascot.set_paintable(Some(&tex));
         }
@@ -548,7 +557,7 @@ impl OverlayState {
 
         // Footer hint
         let footer = gtk4::Label::new(Some(
-            "Enter: dán · Shift+Enter: dán Terminal · 1-9: chọn nhanh · Esc: đóng",
+            "Ctrl+F / /: tìm · Enter: dán · Shift+Enter: Terminal · Alt+1-9: nhanh · Esc: đóng",
         ));
         footer.add_css_class("kawaii-footer");
         footer.set_halign(gtk4::Align::Start);
@@ -681,7 +690,15 @@ impl OverlayState {
                     return glib::Propagation::Stop;
                 }
 
-                // Alt+1..9 always quick-pastes in Clipboard tab
+                // Ctrl+F focuses the search box from any tab
+                if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                    && (keyval == gdk::Key::f || keyval == gdk::Key::F)
+                {
+                    st.search_entry.grab_focus();
+                    return glib::Propagation::Stop;
+                }
+
+                // Alt+1..9 always quick-pastes in Clipboard tab (even while searching)
                 if modifiers.contains(gdk::ModifierType::ALT_MASK) {
                     if let Some(num) = keyval_to_1_9(keyval) {
                         st.paste_index(
@@ -691,6 +708,14 @@ impl OverlayState {
                         );
                         return glib::Propagation::Stop;
                     }
+                }
+
+                let search_focused = st.is_search_focused();
+
+                // '/' focuses search when not already typing inside the search entry
+                if !search_focused && keyval == gdk::Key::slash {
+                    st.search_entry.grab_focus();
+                    return glib::Propagation::Stop;
                 }
 
                 if st.active_tab.get() == ActiveTab::Clipboard {
@@ -712,7 +737,7 @@ impl OverlayState {
                         st.paste_index(idx, false, if shift { Some(true) } else { None });
                         return glib::Propagation::Stop;
                     }
-                    if !st.search_entry.has_focus() {
+                    if !search_focused {
                         if let Some(num) = keyval_to_1_9(keyval) {
                             st.paste_index(num - 1, false, None);
                             return glib::Propagation::Stop;
@@ -756,6 +781,14 @@ impl OverlayState {
 
     fn is_visible(&self) -> bool {
         self.window.is_visible()
+    }
+
+    fn is_search_focused(&self) -> bool {
+        if self.search_entry.has_focus() || self.search_entry.focus_child().is_some() {
+            return true;
+        }
+        gtk4::prelude::RootExt::focus(&self.window)
+            .is_some_and(|w| w.is_ancestor(&self.search_entry))
     }
 
     fn toggle(self: &Rc<Self>) {

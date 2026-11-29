@@ -157,10 +157,12 @@ bindsym $mod+v exec ~/.local/bin/kawaiiclip toggle
 
 | Key | Action |
 | --- | --- |
+| `Ctrl + F` / `/` | Focus the search bar |
 | `↑` / `↓` | Move selection |
 | `Enter` / Click | Copy & auto-paste (`Ctrl+V`, or `Ctrl+Shift+V` if Terminal mode is active) |
 | `Shift + Enter` | Copy & auto-paste with `Ctrl+Shift+V` (for terminals) |
-| `1` – `9` / `Alt + 1` – `9` | Quick-paste item #1–9 |
+| `1` – `9` | Quick-paste item #1–9 (when not typing in the search bar) |
+| `Alt + 1` – `9` | Quick-paste item #1–9 anytime (even while searching) |
 | `Delete` | Delete selected clipboard entry |
 | `Esc` / Click outside | Close overlay |
 
