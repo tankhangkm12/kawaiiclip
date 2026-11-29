@@ -6,12 +6,18 @@ BIN_DIR="${HOME}/.local/bin"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/512x512/apps"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 
-echo "==> Building KawaiiClip (release)..."
-cd "${REPO_DIR}"
-cargo build --release
+if [ -x "${REPO_DIR}/kawaiiclip" ]; then
+    echo "==> Using prebuilt KawaiiClip binary..."
+    BIN_SRC="${REPO_DIR}/kawaiiclip"
+else
+    echo "==> Building KawaiiClip (release)..."
+    cd "${REPO_DIR}"
+    cargo build --release
+    BIN_SRC="${REPO_DIR}/target/release/kawaiiclip"
+fi
 
 echo "==> Installing binary to ${BIN_DIR}/kawaiiclip..."
-install -Dm755 "${REPO_DIR}/target/release/kawaiiclip" "${BIN_DIR}/kawaiiclip"
+install -Dm755 "${BIN_SRC}" "${BIN_DIR}/kawaiiclip"
 
 echo "==> Installing icon to ${ICON_DIR}/kawaiiclip.png..."
 install -Dm644 "${REPO_DIR}/assets/icon.png" "${ICON_DIR}/kawaiiclip.png"

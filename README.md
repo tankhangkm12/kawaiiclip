@@ -65,6 +65,21 @@ sudo apt install cargo rustc libgtk-4-dev libgtk4-layer-shell-dev libsqlite3-dev
 
 ## Quick Install
 
+### Option 1: Prebuilt Binary (GitHub Releases — No Rust Toolchain Needed)
+
+Download the latest `linux-x86_64` archive from the [Releases page](https://github.com/tankhangkm12/kawaiiclip/releases):
+
+```bash
+curl -LO https://github.com/tankhangkm12/kawaiiclip/releases/latest/download/kawaiiclip-v0.1.0-linux-x86_64.tar.gz
+tar -xzf kawaiiclip-v0.1.0-linux-x86_64.tar.gz
+cd kawaiiclip-v0.1.0-linux-x86_64
+./install.sh
+```
+
+*(Make sure runtime libraries `gtk4`, `gtk4-layer-shell`, and `sqlite` are installed.)*
+
+### Option 2: Build from Source
+
 ```bash
 git clone https://github.com/tankhangkm12/kawaiiclip.git
 cd kawaiiclip
