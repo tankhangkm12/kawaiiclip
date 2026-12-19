@@ -1,18 +1,25 @@
 use crate::config::AppConfig;
 use crate::emoji_data::{EMOJIS, KAOMOJIS, QuickGlyph, SYMBOLS};
-use crate::store::{ClipItem, ClipKind, ClipStore};
+use crate::store::{ClipKind, ClipStore, ClipSummary, ensure_thumbnail_for_blob};
 use crate::wayland_clip::{WaylandCmd, WaylandHandle};
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 const MASCOT_PNG: &[u8] = include_bytes!("../assets/mascot.png");
+const MAX_THUMB_CACHE_ENTRIES: usize = 64;
+const SEARCH_DEBOUNCE_MS: u64 = 100;
+const AUTO_HIDE_GRACE_MS: u128 = 300;
 
 const ANIME_CSS: &str = r#"
 window.kawaii-window {
@@ -292,15 +299,111 @@ pub enum UiEvent {
     Quit,
 }
 
-/// Controller wrapping the GTK4 Layer-Shell window and its live refresh logic.
+struct EventQueueShared {
+    queue: Mutex<VecDeque<UiEvent>>,
+    scheduled: AtomicBool,
+}
+
+struct MainThreadUi {
+    state: Rc<OverlayState>,
+    app: gtk4::Application,
+    _hold_guard: gio::ApplicationHoldGuard,
+}
+
+thread_local! {
+    static MAIN_THREAD_UI: RefCell<Option<MainThreadUi>> = const { RefCell::new(None) };
+}
+
+/// Event-driven controller that wakes the GTK4 main loop on demand (0% idle CPU).
 #[derive(Clone)]
 pub struct UiController {
-    sender: async_channel_compat::Sender<UiEvent>,
+    shared: Arc<EventQueueShared>,
 }
 
 impl UiController {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new(EventQueueShared {
+                queue: Mutex::new(VecDeque::new()),
+                scheduled: AtomicBool::new(false),
+            }),
+        }
+    }
+
     pub fn send(&self, ev: UiEvent) {
-        self.sender.send(ev);
+        if let Ok(mut q) = self.shared.queue.lock() {
+            q.push_back(ev);
+        }
+        if !self.shared.scheduled.swap(true, Ordering::AcqRel) {
+            let shared = self.shared.clone();
+            glib::MainContext::default().invoke(move || {
+                drain_ui_events(&shared);
+            });
+        }
+    }
+}
+
+fn drain_ui_events(shared: &Arc<EventQueueShared>) {
+    loop {
+        shared.scheduled.store(false, Ordering::Release);
+        let events: Vec<UiEvent> = match shared.queue.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => return,
+        };
+        if events.is_empty() {
+            return;
+        }
+        let mut should_quit = false;
+        MAIN_THREAD_UI.with(|slot| {
+            let borrow = slot.borrow();
+            let Some(ui) = borrow.as_ref() else {
+                return;
+            };
+            for ev in events {
+                match ev {
+                    UiEvent::Toggle => ui.state.toggle(),
+                    UiEvent::Show => ui.state.show(),
+                    UiEvent::Hide => ui.state.hide(),
+                    UiEvent::Refresh => {
+                        if ui.state.is_visible() {
+                            ui.state.refresh_view(true);
+                        }
+                    }
+                    UiEvent::ClearUnpinned => {
+                        if let Ok(guard) = ui.state.store.lock() {
+                            let _ = guard.clear_unpinned();
+                        }
+                        ui.state.thumb_cache.borrow_mut().clear();
+                        if ui.state.is_visible() {
+                            ui.state.refresh_view(false);
+                        }
+                    }
+                    UiEvent::Quit => {
+                        if let Ok(guard) = ui.state.store.lock() {
+                            guard.checkpoint();
+                        }
+                        ui.app.quit();
+                        should_quit = true;
+                        break;
+                    }
+                }
+            }
+        });
+        if should_quit {
+            MAIN_THREAD_UI.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            return;
+        }
+        // Re-check if more events arrived while processing.
+        let has_more = shared
+            .queue
+            .lock()
+            .map(|q| !q.is_empty())
+            .unwrap_or(false);
+        if !has_more {
+            return;
+        }
     }
 }
 
@@ -315,7 +418,7 @@ pub fn run_ui_app<F>(
 {
     let app = gtk4::Application::builder()
         .application_id("io.github.tankhangkm12.kawaiiclip")
-        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
     let ready_cell = RefCell::new(Some(on_ready));
@@ -324,44 +427,20 @@ pub fn run_ui_app<F>(
         let hold_guard = app.hold();
         install_css();
 
-        let (tx, rx) = async_channel_compat::channel();
-        let controller = UiController { sender: tx };
-
-        let state = Rc::new(OverlayState::new(
+        let controller = UiController::new();
+        let state = OverlayState::new(
             app,
             config.clone(),
             store.clone(),
             wayland.clone(),
-        ));
-        state.refresh_view();
+        );
 
-        let state_rx = state.clone();
-        let app_clone = app.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-            let _keep_alive = &hold_guard;
-            while let Some(ev) = rx.try_recv() {
-                match ev {
-                    UiEvent::Toggle => state_rx.toggle(),
-                    UiEvent::Show => state_rx.show(),
-                    UiEvent::Hide => state_rx.hide(),
-                    UiEvent::Refresh => {
-                        if state_rx.is_visible() {
-                            state_rx.refresh_view();
-                        }
-                    }
-                    UiEvent::ClearUnpinned => {
-                        if let Ok(guard) = state_rx.store.lock() {
-                            let _ = guard.clear_unpinned();
-                        }
-                        state_rx.refresh_view();
-                    }
-                    UiEvent::Quit => {
-                        app_clone.quit();
-                        return glib::ControlFlow::Break;
-                    }
-                }
-            }
-            glib::ControlFlow::Continue
+        MAIN_THREAD_UI.with(|slot| {
+            *slot.borrow_mut() = Some(MainThreadUi {
+                state,
+                app: app.clone(),
+                _hold_guard: hold_guard,
+            });
         });
 
         if let Some(cb) = ready_cell.borrow_mut().take() {
@@ -380,8 +459,11 @@ struct OverlayState {
 
     active_tab: Cell<ActiveTab>,
     term_paste_mode: Cell<bool>,
+    suppress_search_signal: Cell<bool>,
+    search_debounce_id: RefCell<Option<glib::SourceId>>,
     shown_at: RefCell<Option<Instant>>,
-    current_items: RefCell<Vec<ClipItem>>,
+    current_items: RefCell<Vec<ClipSummary>>,
+    thumb_cache: RefCell<HashMap<String, gdk::Texture>>,
 
     search_entry: gtk4::SearchEntry,
     count_label: gtk4::Label,
@@ -570,8 +652,11 @@ impl OverlayState {
             wayland,
             active_tab: Cell::new(ActiveTab::Clipboard),
             term_paste_mode: Cell::new(false),
+            suppress_search_signal: Cell::new(false),
+            search_debounce_id: RefCell::new(None),
             shown_at: RefCell::new(None),
             current_items: RefCell::new(Vec::new()),
+            thumb_cache: RefCell::new(HashMap::new()),
             search_entry,
             count_label,
             term_btn,
@@ -626,7 +711,8 @@ impl OverlayState {
                 if let Ok(guard) = st.store.lock() {
                     let _ = guard.clear_unpinned();
                 }
-                st.refresh_view();
+                st.thumb_cache.borrow_mut().clear();
+                st.refresh_view(false);
             });
         }
 
@@ -644,11 +730,25 @@ impl OverlayState {
             });
         }
 
-        // Search filter
+        // Debounced search filter
         {
             let st = self.clone();
             self.search_entry.connect_search_changed(move |_| {
-                st.refresh_view();
+                if st.suppress_search_signal.get() {
+                    return;
+                }
+                if let Some(prev) = st.search_debounce_id.borrow_mut().take() {
+                    prev.remove();
+                }
+                let st_timer = st.clone();
+                let source_id = glib::timeout_add_local_once(
+                    Duration::from_millis(SEARCH_DEBOUNCE_MS),
+                    move || {
+                        *st_timer.search_debounce_id.borrow_mut() = None;
+                        st_timer.refresh_view(false);
+                    },
+                );
+                *st.search_debounce_id.borrow_mut() = Some(source_id);
             });
         }
 
@@ -663,7 +763,7 @@ impl OverlayState {
             });
         }
 
-        // Auto-hide when losing focus (with brief grace period after mapping)
+        // Auto-hide when losing focus (with grace period after mapping)
         {
             let st = self.clone();
             self.window.connect_is_active_notify(move |win| {
@@ -671,7 +771,7 @@ impl OverlayState {
                     let allow_hide = st
                         .shown_at
                         .borrow()
-                        .is_some_and(|t| t.elapsed().as_millis() > 180);
+                        .is_some_and(|t| t.elapsed().as_millis() > AUTO_HIDE_GRACE_MS);
                     if allow_hide {
                         st.hide();
                     }
@@ -776,7 +876,7 @@ impl OverlayState {
             }
         }
         self.clear_btn.set_visible(tab == ActiveTab::Clipboard);
-        self.refresh_view();
+        self.refresh_view(false);
     }
 
     fn is_visible(&self) -> bool {
@@ -801,7 +901,14 @@ impl OverlayState {
 
     fn show(self: &Rc<Self>) {
         *self.shown_at.borrow_mut() = Some(Instant::now());
+        if let Some(prev) = self.search_debounce_id.borrow_mut().take() {
+            prev.remove();
+        }
+        // Suppress search_changed signal so we only refresh ONCE instead of twice.
+        self.suppress_search_signal.set(true);
         self.search_entry.set_text("");
+        self.suppress_search_signal.set(false);
+
         self.set_tab(ActiveTab::Clipboard);
         self.window.set_keyboard_mode(KeyboardMode::Exclusive);
         self.window.set_visible(true);
@@ -815,6 +922,9 @@ impl OverlayState {
     }
 
     fn hide(&self) {
+        if let Some(prev) = self.search_debounce_id.borrow_mut().take() {
+            prev.remove();
+        }
         self.window.set_keyboard_mode(KeyboardMode::None);
         self.window.set_visible(false);
     }
@@ -836,17 +946,20 @@ impl OverlayState {
         }
     }
 
-    fn paste_index(&self, idx: usize, plain_text: bool, shift_override: Option<bool>) {
-        let item = {
-            let items = self.current_items.borrow();
-            items.get(idx).cloned()
+    fn paste_by_id(&self, id: i64, plain_text: bool, shift_override: Option<bool>) {
+        let full_item = match self.store.lock() {
+            Ok(guard) => {
+                let item = guard.get(id).ok().flatten();
+                if item.is_some() {
+                    let _ = guard.touch(id);
+                }
+                item
+            }
+            Err(_) => None,
         };
-        let Some(item) = item else {
+        let Some(item) = full_item else {
             return;
         };
-        if let Ok(guard) = self.store.lock() {
-            let _ = guard.touch(item.id);
-        }
         let use_shift = shift_override.unwrap_or_else(|| self.term_paste_mode.get());
         self.hide();
         self.wayland.send(WaylandCmd::SetClipboard {
@@ -855,6 +968,16 @@ impl OverlayState {
             auto_paste: self.config.auto_paste,
             use_shift_paste: use_shift,
         });
+    }
+
+    fn paste_index(&self, idx: usize, plain_text: bool, shift_override: Option<bool>) {
+        let id = {
+            let items = self.current_items.borrow();
+            items.get(idx).map(|i| i.id)
+        };
+        if let Some(id) = id {
+            self.paste_by_id(id, plain_text, shift_override);
+        }
     }
 
     fn delete_index(self: &Rc<Self>, idx: usize) {
@@ -866,31 +989,42 @@ impl OverlayState {
             if let Ok(guard) = self.store.lock() {
                 let _ = guard.delete(id);
             }
-            self.refresh_view();
+            self.refresh_view(true);
         }
     }
 
-    fn refresh_view(self: &Rc<Self>) {
+    fn refresh_view(self: &Rc<Self>, preserve_position: bool) {
         let query = self.search_entry.text().to_string();
         let tab = self.active_tab.get();
 
         if tab == ActiveTab::Clipboard {
             self.content_stack.set_visible_child_name("clipboard");
-            self.refresh_clipboard_list(&query);
+            self.refresh_clipboard_list(&query, preserve_position);
         } else {
             self.content_stack.set_visible_child_name("glyphs");
             self.refresh_glyphs(tab, &query);
         }
     }
 
-    fn refresh_clipboard_list(self: &Rc<Self>, query: &str) {
+    fn refresh_clipboard_list(self: &Rc<Self>, query: &str, preserve_position: bool) {
+        let prev_idx = if preserve_position {
+            self.clip_list.selected_row().map(|r| r.index().max(0))
+        } else {
+            None
+        };
+        let prev_scroll = if preserve_position {
+            Some(self.clip_scroll.vadjustment().value())
+        } else {
+            None
+        };
+
         while let Some(child) = self.clip_list.first_child() {
             self.clip_list.remove(&child);
         }
 
         let (items, total_count) = match self.store.lock() {
             Ok(guard) => {
-                let items = guard.list(Some(query), 120).unwrap_or_default();
+                let items = guard.list_summaries(Some(query), 120).unwrap_or_default();
                 let count = guard.count().unwrap_or(items.len());
                 (items, count)
             }
@@ -907,13 +1041,47 @@ impl OverlayState {
             let row = self.build_clip_row(idx, item);
             self.clip_list.append(&row);
         }
+
+        let count = items.len() as i32;
         *self.current_items.borrow_mut() = items;
-        if let Some(first) = self.clip_list.row_at_index(0) {
-            self.clip_list.select_row(Some(&first));
+
+        if count > 0 {
+            let target_idx = prev_idx.map(|i| i.min(count - 1)).unwrap_or(0);
+            if let Some(row) = self.clip_list.row_at_index(target_idx) {
+                self.clip_list.select_row(Some(&row));
+            }
+            if let Some(val) = prev_scroll {
+                let adj = self.clip_scroll.vadjustment();
+                glib::idle_add_local_once(move || {
+                    adj.set_value(val);
+                });
+            }
         }
     }
 
-    fn build_clip_row(self: &Rc<Self>, idx: usize, item: &ClipItem) -> gtk4::ListBoxRow {
+    fn load_thumbnail_texture(&self, item: &ClipSummary) -> Option<gdk::Texture> {
+        if let Some(tex) = self.thumb_cache.borrow().get(&item.content_hash) {
+            return Some(tex.clone());
+        }
+
+        let blob_path = item.blob_path.as_deref()?;
+        let thumb_path = ensure_thumbnail_for_blob(
+            &self.config.thumbs_dir,
+            &item.content_hash,
+            Path::new(blob_path),
+        );
+        let load_path = thumb_path.as_deref().unwrap_or_else(|| Path::new(blob_path));
+        let tex = gdk::Texture::from_file(&gio::File::for_path(load_path)).ok()?;
+
+        let mut cache = self.thumb_cache.borrow_mut();
+        if cache.len() >= MAX_THUMB_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(item.content_hash.clone(), tex.clone());
+        Some(tex)
+    }
+
+    fn build_clip_row(self: &Rc<Self>, idx: usize, item: &ClipSummary) -> gtk4::ListBoxRow {
         let row = gtk4::ListBoxRow::new();
         let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         card.add_css_class("kawaii-card");
@@ -952,16 +1120,9 @@ impl OverlayState {
             plain_btn.add_css_class("kawaii-card-action");
             plain_btn.set_tooltip_text(Some("Dán dạng chữ thuần (bỏ định dạng)"));
             let st = self.clone();
-            let item_clone = item.clone();
+            let id = item.id;
             plain_btn.connect_clicked(move |_| {
-                let use_shift = st.term_paste_mode.get();
-                st.hide();
-                st.wayland.send(WaylandCmd::SetClipboard {
-                    item: item_clone.clone(),
-                    plain_text: true,
-                    auto_paste: st.config.auto_paste,
-                    use_shift_paste: use_shift,
-                });
+                st.paste_by_id(id, true, None);
             });
             meta_row.append(&plain_btn);
         }
@@ -980,7 +1141,7 @@ impl OverlayState {
                 if let Ok(guard) = st.store.lock() {
                     let _ = guard.toggle_pin(id);
                 }
-                st.refresh_view();
+                st.refresh_view(true);
             });
         }
         meta_row.append(&pin_btn);
@@ -992,11 +1153,13 @@ impl OverlayState {
         {
             let st = self.clone();
             let id = item.id;
+            let hash = item.content_hash.clone();
             del_btn.connect_clicked(move |_| {
                 if let Ok(guard) = st.store.lock() {
                     let _ = guard.delete(id);
                 }
-                st.refresh_view();
+                st.thumb_cache.borrow_mut().remove(&hash);
+                st.refresh_view(true);
             });
         }
         meta_row.append(&del_btn);
@@ -1004,18 +1167,22 @@ impl OverlayState {
 
         // Content preview
         if item.kind == ClipKind::Image {
-            if let Some(path) = &item.blob_path {
-                let pic = gtk4::Picture::for_filename(path);
+            if let Some(tex) = self.load_thumbnail_texture(item) {
+                let pic = gtk4::Picture::for_paintable(&tex);
                 pic.add_css_class("kawaii-thumb");
                 pic.set_can_shrink(true);
                 pic.set_content_fit(gtk4::ContentFit::Contain);
                 pic.set_size_request(-1, 105);
                 pic.set_halign(gtk4::Align::Fill);
                 card.append(&pic);
+            } else {
+                let lbl = gtk4::Label::new(Some(&item.preview));
+                lbl.add_css_class("kawaii-card-text");
+                lbl.set_halign(gtk4::Align::Start);
+                card.append(&lbl);
             }
         } else {
-            let preview = item.preview_text(220);
-            let lbl = gtk4::Label::new(Some(&preview));
+            let lbl = gtk4::Label::new(Some(&item.preview));
             lbl.add_css_class("kawaii-card-text");
             lbl.set_halign(gtk4::Align::Start);
             lbl.set_xalign(0.0);
@@ -1101,35 +1268,5 @@ fn keyval_to_1_9(keyval: gdk::Key) -> Option<usize> {
         gdk::Key::_8 | gdk::Key::KP_8 => Some(8),
         gdk::Key::_9 | gdk::Key::KP_9 => Some(9),
         _ => None,
-    }
-}
-
-/// Minimal thread-safe MPSC queue polled by GLib without extra crate dependencies.
-mod async_channel_compat {
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone)]
-    pub struct Sender<T>(Arc<Mutex<VecDeque<T>>>);
-
-    pub struct Receiver<T>(Arc<Mutex<VecDeque<T>>>);
-
-    pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
-        let q = Arc::new(Mutex::new(VecDeque::new()));
-        (Sender(q.clone()), Receiver(q))
-    }
-
-    impl<T> Sender<T> {
-        pub fn send(&self, val: T) {
-            if let Ok(mut guard) = self.0.lock() {
-                guard.push_back(val);
-            }
-        }
-    }
-
-    impl<T> Receiver<T> {
-        pub fn try_recv(&self) -> Option<T> {
-            self.0.lock().ok()?.pop_front()
-        }
     }
 }

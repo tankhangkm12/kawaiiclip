@@ -1,9 +1,12 @@
 use crate::config::AppConfig;
-use crate::store::{ClipItem, ClipKind, ClipStore};
-use std::collections::HashMap;
+use crate::store::{
+    ClipItem, ClipKind, ClipStore, PreparedImage, PreparedText, prepare_image_blob, prepare_text,
+};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +21,9 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 };
 
 const INTERNAL_MIME: &str = "application/x-kawaiiclip-internal";
+const MAX_CAPTURE_WORKERS: usize = 6;
+const MAX_RETAINED_SOURCES: usize = 2;
+const CAPTURE_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Minimal valid US XKB keymap used for zwp_virtual_keyboard_v1.
 const MINIMAL_XKB_KEYMAP: &str = r#"xkb_keymap {
@@ -73,22 +79,37 @@ pub enum WaylandCmd {
         auto_paste: bool,
         use_shift_paste: bool,
     },
+    TriggerPaste {
+        use_shift_paste: bool,
+    },
+}
+
+/// Shared wake-up pipe writer that safely closes its FD when all handles drop.
+#[derive(Clone)]
+struct WakePipe {
+    write_fd: Arc<OwnedFd>,
+}
+
+impl WakePipe {
+    fn notify(&self) {
+        let byte = [1u8];
+        unsafe {
+            libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1);
+        }
+    }
 }
 
 /// Handle to send commands to the background Wayland thread.
 #[derive(Clone)]
 pub struct WaylandHandle {
     tx: Sender<WaylandCmd>,
-    wake_write_fd: i32,
+    wake: WakePipe,
 }
 
 impl WaylandHandle {
     pub fn send(&self, cmd: WaylandCmd) {
         let _ = self.tx.send(cmd);
-        let byte = [1u8];
-        unsafe {
-            libc::write(self.wake_write_fd, byte.as_ptr().cast(), 1);
-        }
+        self.wake.notify();
     }
 }
 
@@ -104,13 +125,22 @@ enum ClipboardPayload {
     },
 }
 
-struct CapturedOffer {
-    text: Option<String>,
-    html: Option<String>,
-    image: Option<(String, Vec<u8>)>,
+enum CapturedItem {
+    Text(PreparedText),
+    Image(PreparedImage),
+}
+
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct WaylandState {
+    config: AppConfig,
+    started_at: Instant,
     seat: Option<wl_seat::WlSeat>,
     data_manager: Option<ext_data_control_manager_v1::ExtDataControlManagerV1>,
     data_device: Option<ext_data_control_device_v1::ExtDataControlDeviceV1>,
@@ -120,8 +150,12 @@ struct WaylandState {
 
     offer_mimes: HashMap<u32, Vec<String>>,
     sources: HashMap<u32, ClipboardPayload>,
+    source_order: VecDeque<u32>,
     active_source: Option<ext_data_control_source_v1::ExtDataControlSourceV1>,
-    capture_tx: Sender<CapturedOffer>,
+    capture_tx: Sender<CapturedItem>,
+    wake: WakePipe,
+    self_handle: WaylandHandle,
+    active_workers: Arc<AtomicUsize>,
     last_internal_set: Option<Instant>,
 }
 
@@ -137,24 +171,35 @@ pub fn spawn_wayland_thread(
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let wake_read_fd = pipe_fds[0];
-    let wake_write_fd = pipe_fds[1];
+    let wake_read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+    let wake_write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+    let wake = WakePipe {
+        write_fd: Arc::new(wake_write_fd),
+    };
+
+    let handle = WaylandHandle {
+        tx: cmd_tx,
+        wake: wake.clone(),
+    };
+    let handle_for_thread = handle.clone();
 
     std::thread::Builder::new()
         .name("kawaiiclip-wayland".into())
         .spawn(move || {
-            if let Err(err) = run_wayland_loop(config, store, on_change, cmd_rx, wake_read_fd) {
+            if let Err(err) = run_wayland_loop(
+                config,
+                store,
+                on_change,
+                cmd_rx,
+                wake_read_fd,
+                wake,
+                handle_for_thread,
+            ) {
                 eprintln!("Wayland clipboard loop exited: {err}");
-            }
-            unsafe {
-                libc::close(wake_read_fd);
             }
         })?;
 
-    Ok(WaylandHandle {
-        tx: cmd_tx,
-        wake_write_fd,
-    })
+    Ok(handle)
 }
 
 fn run_wayland_loop(
@@ -162,15 +207,19 @@ fn run_wayland_loop(
     store: Arc<Mutex<ClipStore>>,
     on_change: Box<dyn Fn() + Send + Sync>,
     cmd_rx: Receiver<WaylandCmd>,
-    wake_read_fd: i32,
+    wake_read_fd: OwnedFd,
+    wake: WakePipe,
+    self_handle: WaylandHandle,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let conn = Connection::connect_to_env()?;
     let display = conn.display();
     let mut event_queue: EventQueue<WaylandState> = conn.new_event_queue();
     let qh = event_queue.handle();
 
-    let (capture_tx, capture_rx) = mpsc::channel::<CapturedOffer>();
+    let (capture_tx, capture_rx) = mpsc::channel::<CapturedItem>();
     let mut state = WaylandState {
+        config,
+        started_at: Instant::now(),
         seat: None,
         data_manager: None,
         data_device: None,
@@ -179,8 +228,12 @@ fn run_wayland_loop(
         vk_keymap_sent: false,
         offer_mimes: HashMap::new(),
         sources: HashMap::new(),
+        source_order: VecDeque::new(),
         active_source: None,
         capture_tx,
+        wake,
+        self_handle,
+        active_workers: Arc::new(AtomicUsize::new(0)),
         last_internal_set: None,
     };
 
@@ -202,24 +255,18 @@ fn run_wayland_loop(
     loop {
         while let Ok(captured) = capture_rx.try_recv() {
             let mut changed = false;
-            if let Ok(mut guard) = store.lock() {
-                if let Some((mime, bytes)) = captured.image {
-                    if bytes.len() <= config.max_image_bytes
-                        && guard.upsert_image(&mime, &bytes).ok().flatten().is_some()
-                    {
-                        changed = true;
-                    }
-                } else if let Some(text) = captured.text {
-                    if text.len() <= config.max_text_bytes
-                        && guard
-                            .upsert_text(&text, captured.html.as_deref())
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    {
-                        changed = true;
-                    }
-                }
+            match store.lock() {
+                Ok(mut guard) => match captured {
+                    CapturedItem::Image(prepared) => match guard.upsert_prepared_image(&prepared) {
+                        Ok(_) => changed = true,
+                        Err(err) => eprintln!("Failed to store image clip: {err}"),
+                    },
+                    CapturedItem::Text(prepared) => match guard.upsert_prepared_text(&prepared) {
+                        Ok(_) => changed = true,
+                        Err(err) => eprintln!("Failed to store text clip: {err}"),
+                    },
+                },
+                Err(err) => eprintln!("ClipStore mutex poisoned: {err}"),
             }
             if changed {
                 on_change();
@@ -230,11 +277,14 @@ fn run_wayland_loop(
             handle_cmd(&conn, &qh, &mut state, cmd);
         }
 
-        let _ = event_queue.dispatch_pending(&mut state);
+        if let Err(err) = event_queue.dispatch_pending(&mut state) {
+            eprintln!("Wayland dispatch_pending error: {err}");
+        }
         let _ = conn.flush();
 
         let guard = event_queue.prepare_read();
         let wl_fd = conn.as_fd().as_raw_fd();
+        let wake_fd = wake_read_fd.as_raw_fd();
         let mut fds = [
             libc::pollfd {
                 fd: wl_fd,
@@ -242,27 +292,45 @@ fn run_wayland_loop(
                 revents: 0,
             },
             libc::pollfd {
-                fd: wake_read_fd,
+                fd: wake_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
 
-        let timeout_ms = 50;
-        let poll_rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
-        if poll_rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-            if let Some(read_guard) = guard {
-                let _ = read_guard.read();
+        // Sleep indefinitely (0% CPU when idle) until Wayland event, command, or capture wakes us.
+        let poll_rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if poll_rc < 0 {
+            drop(guard);
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-            let _ = event_queue.dispatch_pending(&mut state);
+            return Err(Box::new(err));
+        }
+
+        if (fds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            drop(guard);
+            return Err("Wayland display connection closed".into());
+        }
+
+        if (fds[0].revents & libc::POLLIN) != 0 {
+            if let Some(read_guard) = guard {
+                if let Err(err) = read_guard.read() {
+                    eprintln!("Wayland read error: {err}");
+                }
+            }
+            if let Err(err) = event_queue.dispatch_pending(&mut state) {
+                eprintln!("Wayland dispatch error: {err}");
+            }
         } else {
             drop(guard);
         }
 
-        if poll_rc > 0 && (fds[1].revents & libc::POLLIN) != 0 {
+        if (fds[1].revents & libc::POLLIN) != 0 {
             let mut drain = [0u8; 64];
             unsafe {
-                while libc::read(wake_read_fd, drain.as_mut_ptr().cast(), drain.len()) > 0 {}
+                while libc::read(wake_fd, drain.as_mut_ptr().cast(), drain.len()) > 0 {}
             }
         }
     }
@@ -275,6 +343,14 @@ fn handle_cmd(
     cmd: WaylandCmd,
 ) {
     let (payload, auto_paste, use_shift_paste) = match cmd {
+        WaylandCmd::TriggerPaste { use_shift_paste } => {
+            if let Some(vk) = state.virtual_kb.as_ref().filter(|_| state.vk_keymap_sent) {
+                trigger_virtual_paste(vk, conn, state.started_at, use_shift_paste);
+            } else {
+                std::thread::spawn(move || trigger_ydotool_paste(use_shift_paste));
+            }
+            return;
+        }
         WaylandCmd::SetClipboard {
             item,
             plain_text,
@@ -287,6 +363,7 @@ fn handle_cmd(
                         return;
                     };
                     let Ok(bytes) = std::fs::read(&path) else {
+                        eprintln!("Failed to read image blob {:?}", path);
                         return;
                     };
                     ClipboardPayload::Image {
@@ -334,6 +411,15 @@ fn handle_cmd(
         }
         let sid = source.id().protocol_id();
         state.sources.insert(sid, payload);
+        state.source_order.push_back(sid);
+        while state.source_order.len() > MAX_RETAINED_SOURCES {
+            if let Some(old_sid) = state.source_order.pop_front() {
+                if old_sid != sid {
+                    state.sources.remove(&old_sid);
+                }
+            }
+        }
+
         state.last_internal_set = Some(Instant::now());
         dev.set_selection(Some(&source));
         state.active_source = Some(source);
@@ -341,17 +427,11 @@ fn handle_cmd(
     }
 
     if auto_paste {
-        // Give the compositor a brief moment to return focus to the previous window.
-        let vk_clone = state.virtual_kb.clone();
-        let conn_clone = conn.clone();
-        let sent_keymap = state.vk_keymap_sent;
+        let delay = Duration::from_millis(state.config.auto_paste_delay_ms);
+        let handle = state.self_handle.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(85));
-            if let Some(vk) = vk_clone.filter(|_| sent_keymap) {
-                trigger_virtual_paste(&vk, &conn_clone, use_shift_paste);
-            } else {
-                trigger_ydotool_paste(use_shift_paste);
-            }
+            std::thread::sleep(delay);
+            handle.send(WaylandCmd::TriggerPaste { use_shift_paste });
         });
     }
 }
@@ -375,6 +455,7 @@ fn ensure_keymap(vk: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, flag: &mut 
 fn trigger_virtual_paste(
     vk: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
     conn: &Connection,
+    started_at: Instant,
     use_shift: bool,
 ) {
     const KEY_LEFTCTRL: u32 = 29;
@@ -389,23 +470,25 @@ fn trigger_virtual_paste(
         MOD_CTRL
     };
 
-    vk.key(0, KEY_LEFTCTRL, 1);
+    let ts = || started_at.elapsed().as_millis() as u32;
+
+    vk.key(ts(), KEY_LEFTCTRL, 1);
     if use_shift {
-        vk.key(1, KEY_LEFTSHIFT, 1);
+        vk.key(ts(), KEY_LEFTSHIFT, 1);
     }
     vk.modifiers(mods, 0, 0, 0);
     let _ = conn.flush();
     std::thread::sleep(Duration::from_millis(12));
 
-    vk.key(2, KEY_V, 1);
+    vk.key(ts(), KEY_V, 1);
     let _ = conn.flush();
     std::thread::sleep(Duration::from_millis(12));
 
-    vk.key(3, KEY_V, 0);
+    vk.key(ts(), KEY_V, 0);
     if use_shift {
-        vk.key(4, KEY_LEFTSHIFT, 0);
+        vk.key(ts(), KEY_LEFTSHIFT, 0);
     }
-    vk.key(5, KEY_LEFTCTRL, 0);
+    vk.key(ts(), KEY_LEFTCTRL, 0);
     vk.modifiers(0, 0, 0, 0);
     let _ = conn.flush();
 }
@@ -494,6 +577,70 @@ impl Dispatch<ext_data_control_offer_v1::ExtDataControlOfferV1, ()> for WaylandS
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SelectedMimes {
+    hint_mime: Option<String>,
+    image_mime: Option<(String, &'static str)>, // (original_mime, canonical_mime)
+    text_mime: Option<String>,
+    html_mime: Option<String>,
+}
+
+fn normalize_mime(m: &str) -> String {
+    m.trim().to_ascii_lowercase().replace(' ', "")
+}
+
+fn select_mimes(mimes: &[String]) -> SelectedMimes {
+    let mut selected = SelectedMimes::default();
+    let normalized: Vec<(String, &String)> = mimes.iter().map(|m| (normalize_mime(m), m)).collect();
+
+    for (norm, orig) in &normalized {
+        if norm == "x-kde-passwordmanagerhint" {
+            selected.hint_mime = Some((*orig).clone());
+            break;
+        }
+    }
+
+    const IMAGE_PREFS: [(&str, &str); 4] = [
+        ("image/png", "image/png"),
+        ("image/jpeg", "image/jpeg"),
+        ("image/jpg", "image/jpeg"),
+        ("image/webp", "image/webp"),
+    ];
+    'img: for (target, canonical) in IMAGE_PREFS {
+        for (norm, orig) in &normalized {
+            if norm == target {
+                selected.image_mime = Some(((*orig).clone(), canonical));
+                break 'img;
+            }
+        }
+    }
+
+    const TEXT_PREFS: [&str; 5] = [
+        "text/plain;charset=utf-8",
+        "utf8_string",
+        "text/plain",
+        "string",
+        "text",
+    ];
+    'txt: for target in TEXT_PREFS {
+        for (norm, orig) in &normalized {
+            if norm == target {
+                selected.text_mime = Some((*orig).clone());
+                break 'txt;
+            }
+        }
+    }
+
+    for (norm, orig) in &normalized {
+        if norm == "text/html" || norm.starts_with("text/html;") {
+            selected.html_mime = Some((*orig).clone());
+            break;
+        }
+    }
+
+    selected
+}
+
 impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -507,14 +654,19 @@ impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for Waylan
             ext_data_control_device_v1::Event::DataOffer { id } => {
                 state.offer_mimes.insert(id.id().protocol_id(), Vec::new());
             }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                // Clean up primary selection offers so they never leak or corrupt Selection offers.
+                if let Some(offer) = id {
+                    state.offer_mimes.remove(&offer.id().protocol_id());
+                    offer.destroy();
+                }
+            }
             ext_data_control_device_v1::Event::Selection { id } => {
                 let Some(offer) = id else {
-                    state.offer_mimes.clear();
                     return;
                 };
                 let oid = offer.id().protocol_id();
                 let mimes = state.offer_mimes.remove(&oid).unwrap_or_default();
-                state.offer_mimes.clear();
 
                 if mimes.iter().any(|m| m == INTERNAL_MIME) {
                     offer.destroy();
@@ -526,73 +678,134 @@ impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for Waylan
                         return;
                     }
                 }
-                if mimes.iter().any(|m| m == "x-kde-passwordManagerHint") {
-                    if let Some(hint) = receive_mime(&offer, conn, "x-kde-passwordManagerHint", 128)
-                    {
-                        if String::from_utf8_lossy(&hint).trim() == "secret" {
-                            offer.destroy();
-                            return;
-                        }
-                    }
-                }
 
-                let image_mime = ["image/png", "image/jpeg", "image/webp"]
-                    .into_iter()
-                    .find(|target| mimes.iter().any(|m| m == target));
-
-                if let Some(mime) = image_mime {
-                    if let Some(read_fd) = begin_receive(&offer, conn, mime) {
-                        offer.destroy();
-                        let tx = state.capture_tx.clone();
-                        let mime_owned = mime.to_string();
-                        std::thread::spawn(move || {
-                            if let Some(bytes) = read_fd_limited(read_fd, 20 * 1024 * 1024) {
-                                let _ = tx.send(CapturedOffer {
-                                    text: None,
-                                    html: None,
-                                    image: Some((mime_owned, bytes)),
-                                });
-                            }
-                        });
-                        return;
-                    }
-                }
-
-                let text_mime = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
-                    .into_iter()
-                    .find(|target| mimes.iter().any(|m| m == target));
-
-                if let Some(tmime) = text_mime {
-                    let text_fd = begin_receive(&offer, conn, tmime);
-                    let html_fd = if mimes.iter().any(|m| m == "text/html") {
-                        begin_receive(&offer, conn, "text/html")
-                    } else {
-                        None
-                    };
+                let sel = select_mimes(&mimes);
+                if sel.image_mime.is_none() && sel.text_mime.is_none() && sel.html_mime.is_none() {
                     offer.destroy();
-
-                    if let Some(tfd) = text_fd {
-                        let tx = state.capture_tx.clone();
-                        std::thread::spawn(move || {
-                            let Some(tbytes) = read_fd_limited(tfd, 2 * 1024 * 1024) else {
-                                return;
-                            };
-                            let text = String::from_utf8_lossy(&tbytes).into_owned();
-                            let html = html_fd
-                                .and_then(|hfd| read_fd_limited(hfd, 2 * 1024 * 1024))
-                                .map(|hb| String::from_utf8_lossy(&hb).into_owned())
-                                .filter(|s| !s.trim().is_empty());
-                            let _ = tx.send(CapturedOffer {
-                                text: Some(text),
-                                html,
-                                image: None,
-                            });
-                        });
-                    }
                     return;
                 }
 
-                offer.destroy();
+                let prev_workers = state.active_workers.fetch_add(1, Ordering::AcqRel);
+                if prev_workers >= MAX_CAPTURE_WORKERS {
+                    state.active_workers.fetch_sub(1, Ordering::AcqRel);
+                    eprintln!("Dropping clipboard capture: too many concurrent transfers");
+                    offer.destroy();
+                    return;
+                }
+                let worker_guard = WorkerGuard(state.active_workers.clone());
+
+                let hint_fd = sel
+                    .hint_mime
+                    .as_deref()
+                    .and_then(|m| begin_receive(&offer, conn, m));
+                let img_fd = sel
+                    .image_mime
+                    .as_ref()
+                    .and_then(|(orig, _)| begin_receive(&offer, conn, orig));
+                let text_fd = sel
+                    .text_mime
+                    .as_deref()
+                    .and_then(|m| begin_receive(&offer, conn, m));
+                let html_fd = sel
+                    .html_mime
+                    .as_deref()
+                    .and_then(|m| begin_receive(&offer, conn, m));
+
+                let _ = conn.flush();
+
+                let tx = state.capture_tx.clone();
+                let wake = state.wake.clone();
+                let conn_clone = conn.clone();
+                let blobs_dir = state.config.blobs_dir.clone();
+                let thumbs_dir = state.config.thumbs_dir.clone();
+                let max_image_bytes = state.config.max_image_bytes;
+                let max_text_bytes = state.config.max_text_bytes;
+                let canonical_img_mime = sel.image_mime.map(|(_, c)| c.to_string());
+
+                std::thread::spawn(move || {
+                    let _guard = worker_guard;
+
+                    // Slots: 0 = hint, 1 = image, 2 = text, 3 = html
+                    let mut requests: Vec<(usize, OwnedFd, usize)> = Vec::new();
+                    if let Some(fd) = hint_fd {
+                        requests.push((0, fd, 128));
+                    }
+                    if let Some(fd) = img_fd {
+                        requests.push((1, fd, max_image_bytes));
+                    }
+                    if let Some(fd) = text_fd {
+                        requests.push((2, fd, max_text_bytes));
+                    }
+                    if let Some(fd) = html_fd {
+                        requests.push((3, fd, max_text_bytes));
+                    }
+
+                    let results = read_fds_with_timeout(requests, CAPTURE_READ_TIMEOUT);
+
+                    // Destroy the offer ONLY after all pipes have finished reading.
+                    offer.destroy();
+                    let _ = conn_clone.flush();
+
+                    if let Some(Some(hint_bytes)) = results.get(&0) {
+                        if String::from_utf8_lossy(hint_bytes).trim() == "secret" {
+                            return;
+                        }
+                    }
+
+                    let img_bytes = results.get(&1).and_then(|v| v.as_ref()).filter(|b| !b.is_empty());
+                    let text_str = results
+                        .get(&2)
+                        .and_then(|v| v.as_ref())
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .filter(|s| !s.is_empty());
+                    let html_str = results
+                        .get(&3)
+                        .and_then(|v| v.as_ref())
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .filter(|s| !s.trim().is_empty());
+
+                    // Prefer text/HTML when an office/IDE app offers rich text + thumbnail image simultaneously;
+                    // otherwise prefer image (with fallback to text/HTML if image read failed or was empty).
+                    let prefer_text_over_image = text_str.as_deref().is_some_and(|t| {
+                        let trimmed = t.trim();
+                        html_str.is_some()
+                            && !trimmed.is_empty()
+                            && !trimmed.starts_with("http://")
+                            && !trimmed.starts_with("https://")
+                            && !trimmed.starts_with("file://")
+                    });
+
+                    let captured = if !prefer_text_over_image
+                        && img_bytes.is_some()
+                        && canonical_img_mime.is_some()
+                    {
+                        let bytes = img_bytes.unwrap();
+                        let mime = canonical_img_mime.as_deref().unwrap();
+                        prepare_image_blob(&blobs_dir, &thumbs_dir, mime, bytes)
+                            .map(CapturedItem::Image)
+                    } else if let Some(text) = text_str.as_deref() {
+                        prepare_text(text, html_str.as_deref()).map(CapturedItem::Text)
+                    } else if let Some(html) = html_str.as_deref() {
+                        let fallback_text = strip_html_tags(html);
+                        let effective = if fallback_text.is_empty() {
+                            html
+                        } else {
+                            &fallback_text
+                        };
+                        prepare_text(effective, Some(html)).map(CapturedItem::Text)
+                    } else if let (Some(bytes), Some(mime)) = (img_bytes, canonical_img_mime.as_deref()) {
+                        prepare_image_blob(&blobs_dir, &thumbs_dir, mime, bytes)
+                            .map(CapturedItem::Image)
+                    } else {
+                        None
+                    };
+
+                    if let Some(item) = captured {
+                        if tx.send(item).is_ok() {
+                            wake.notify();
+                        }
+                    }
+                });
             }
             _ => {}
         }
@@ -638,6 +851,7 @@ impl Dispatch<ext_data_control_source_v1::ExtDataControlSourceV1, ()> for Waylan
             }
             ext_data_control_source_v1::Event::Cancelled => {
                 state.sources.remove(&sid);
+                state.source_order.retain(|&id| id != sid);
                 source.destroy();
             }
             _ => {}
@@ -657,37 +871,224 @@ fn begin_receive(
     }
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    // Set non-blocking ONLY on our read end so poll() can multiplex all FDs cleanly.
+    unsafe {
+        let flags = libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
     offer.receive(mime.to_string(), write_fd.as_fd());
     let _ = conn.flush();
     Some(read_fd)
 }
 
-fn receive_mime(
-    offer: &ext_data_control_offer_v1::ExtDataControlOfferV1,
-    conn: &Connection,
-    mime: &str,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    let read_fd = begin_receive(offer, conn, mime)?;
-    read_fd_limited(read_fd, max_bytes)
-}
+/// Reads multiple non-blocking pipe FDs concurrently with a hard deadline, preventing pipe deadlocks and hangs.
+fn read_fds_with_timeout(
+    requests: Vec<(usize, OwnedFd, usize)>,
+    timeout: Duration,
+) -> HashMap<usize, Option<Vec<u8>>> {
+    struct Slot {
+        key: usize,
+        file: File,
+        max_bytes: usize,
+        buf: Vec<u8>,
+        done: bool,
+        failed: bool,
+    }
 
-fn read_fd_limited(fd: OwnedFd, max_bytes: usize) -> Option<Vec<u8>> {
-    let mut file = File::from(fd);
-    let mut buf = Vec::new();
+    let mut slots: Vec<Slot> = requests
+        .into_iter()
+        .map(|(key, fd, max_bytes)| Slot {
+            key,
+            file: File::from(fd),
+            max_bytes,
+            buf: Vec::new(),
+            done: false,
+            failed: false,
+        })
+        .collect();
+
+    let deadline = Instant::now() + timeout;
     let mut chunk = [0u8; 16384];
+
     loop {
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() + n > max_bytes {
-                    return None;
-                }
-                buf.extend_from_slice(&chunk[..n]);
+        let active_indices: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.done)
+            .map(|(i, _)| i)
+            .collect();
+        if active_indices.is_empty() {
+            break;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+
+        let mut pollfds: Vec<libc::pollfd> = active_indices
+            .iter()
+            .map(|&idx| libc::pollfd {
+                fd: slots[idx].file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+
+        let rc = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                remaining_ms,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
+
+        for (p_idx, &slot_idx) in active_indices.iter().enumerate() {
+            let revents = pollfds[p_idx].revents;
+            if revents == 0 {
+                continue;
+            }
+            let slot = &mut slots[slot_idx];
+            loop {
+                match slot.file.read(&mut chunk) {
+                    Ok(0) => {
+                        slot.done = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if slot.buf.len() + n > slot.max_bytes {
+                            slot.failed = true;
+                            slot.done = true;
+                            break;
+                        }
+                        slot.buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        slot.failed = true;
+                        slot.done = true;
+                        break;
+                    }
+                }
+            }
+            if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                slot.failed = true;
+                slot.done = true;
+            }
         }
     }
-    Some(buf)
+
+    let mut out = HashMap::new();
+    for slot in slots {
+        if slot.done && !slot.failed {
+            out.insert(slot.key, Some(slot.buf));
+        } else {
+            out.insert(slot.key, None);
+        }
+    }
+    out
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(1024));
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_mimes_case_insensitively_with_whitespace() {
+        let mimes = vec![
+            "text/plain; charset=UTF-8".to_string(),
+            "TEXT/HTML; charset=utf-8".to_string(),
+            "image/JPG".to_string(),
+            "X-KDE-PasswordManagerHint".to_string(),
+        ];
+        let sel = select_mimes(&mimes);
+        assert_eq!(sel.text_mime.as_deref(), Some("text/plain; charset=UTF-8"));
+        assert_eq!(sel.html_mime.as_deref(), Some("TEXT/HTML; charset=utf-8"));
+        assert_eq!(
+            sel.image_mime,
+            Some(("image/JPG".to_string(), "image/jpeg"))
+        );
+        assert_eq!(sel.hint_mime.as_deref(), Some("X-KDE-PasswordManagerHint"));
+    }
+
+    #[test]
+    fn reads_multiple_pipes_concurrently_and_times_out_hung_pipe() {
+        let mk_pipe = || {
+            let mut fds = [0i32; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            unsafe {
+                let flags = libc::fcntl(r.as_raw_fd(), libc::F_GETFL);
+                libc::fcntl(r.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            (r, w)
+        };
+
+        let (r1, w1) = mk_pipe();
+        let (r2, w2) = mk_pipe();
+        let (r_hung, _w_hung_kept_open) = mk_pipe();
+
+        // Write large data (>64KB pipe buffer) to w2 BEFORE w1 to verify no deadlock!
+        let big_payload = vec![b'B'; 128 * 1024];
+        let big_clone = big_payload.clone();
+        std::thread::spawn(move || {
+            let mut f2 = File::from(w2);
+            f2.write_all(&big_clone).unwrap();
+            drop(f2);
+            let mut f1 = File::from(w1);
+            f1.write_all(b"hello-text").unwrap();
+        });
+
+        let res = read_fds_with_timeout(
+            vec![(1, r1, 1024), (2, r2, 256 * 1024), (3, r_hung, 1024)],
+            Duration::from_millis(250),
+        );
+
+        assert_eq!(res.get(&1).and_then(|v| v.as_deref()), Some(b"hello-text".as_slice()));
+        assert_eq!(res.get(&2).and_then(|v| v.as_deref()), Some(big_payload.as_slice()));
+        assert_eq!(res.get(&3).and_then(|v| v.as_deref()), None);
+    }
+
+    #[test]
+    fn strips_basic_html_tags() {
+        assert_eq!(
+            strip_html_tags("<p>Hello <b>Senpai</b>!</p>"),
+            "Hello Senpai!"
+        );
+    }
 }

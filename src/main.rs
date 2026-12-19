@@ -6,13 +6,18 @@ mod ui;
 mod wayland_clip;
 
 use config::AppConfig;
-use store::ClipStore;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use store::ClipStore;
 use tray::{TrayCallbacks, spawn_tray};
 use ui::{UiController, UiEvent, run_ui_app};
 use wayland_clip::spawn_wayland_thread;
+
+const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() {
     let config = AppConfig::load();
@@ -26,7 +31,7 @@ fn main() {
                     // Start daemon in background if not yet running, then ask it to show.
                     let _ = spawn_detached_daemon();
                     for _ in 0..25 {
-                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        std::thread::sleep(Duration::from_millis(80));
                         if send_ipc_command(&config, "show").is_ok() {
                             return;
                         }
@@ -53,11 +58,32 @@ fn main() {
     }
 }
 
+fn acquire_instance_lock(config: &AppConfig) -> Option<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&config.lock_path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Some(file)
+    } else {
+        None
+    }
+}
+
 fn run_daemon(config: AppConfig) {
     if let Err(err) = config.ensure_dirs() {
         eprintln!("Failed to initialize data dirs: {err}");
         std::process::exit(1);
     }
+
+    let Some(_lock_guard) = acquire_instance_lock(&config) else {
+        eprintln!("KawaiiClip daemon is already running.");
+        return;
+    };
 
     let store = match ClipStore::open(&config) {
         Ok(s) => Arc::new(Mutex::new(s)),
@@ -90,6 +116,7 @@ fn run_daemon(config: AppConfig) {
 
     let ui_slot_ready = ui_slot.clone();
     let config_ipc = config.clone();
+    let store_shutdown = store.clone();
     run_ui_app(config, store, wayland, move |controller| {
         if let Ok(mut guard) = ui_slot_ready.lock() {
             *guard = Some(controller.clone());
@@ -112,6 +139,10 @@ fn run_daemon(config: AppConfig) {
             on_quit: Arc::new(move || ctrl_quit.send(UiEvent::Quit)),
         });
     });
+
+    if let Ok(guard) = store_shutdown.lock() {
+        guard.checkpoint();
+    }
 }
 
 fn run_ipc_server(config: &AppConfig, ctrl: UiController) {
@@ -125,6 +156,8 @@ fn run_ipc_server(config: &AppConfig, ctrl: UiController) {
     };
 
     for stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IPC_TIMEOUT));
         let mut reader = BufReader::new(&stream);
         let mut line = String::new();
         if reader.read_line(&mut line).is_ok() {
@@ -148,6 +181,8 @@ fn run_ipc_server(config: &AppConfig, ctrl: UiController) {
 
 fn send_ipc_command(config: &AppConfig, cmd: &str) -> std::io::Result<String> {
     let mut stream = UnixStream::connect(&config.socket_path)?;
+    stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+    stream.set_write_timeout(Some(IPC_TIMEOUT))?;
     stream.write_all(cmd.as_bytes())?;
     stream.write_all(b"\n")?;
     let mut reader = BufReader::new(stream);
